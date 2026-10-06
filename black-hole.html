@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Black hole</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --void: #04050a;
+    --ink: #ece6da;
+    --ink-dim: rgba(236, 230, 218, 0.62);
+    --line: rgba(236, 230, 218, 0.18);
+    --panel: rgba(8, 9, 14, 0.55);
+    --ember: #ff9b50;
+    box-sizing: border-box;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --void: #04050a; --ink: #ece6da; }
+  }
+  :root[data-theme="dark"] { --void: #04050a; --ink: #ece6da; }
+  html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+  *, *::before, *::after { box-sizing: inherit; }
+  html, body { height: 100%; margin: 0; background: var(--void); color: var(--ink); }
+  body {
+    font-family: "Instrument Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    display: block; touch-action: none; cursor: grab; background: var(--void);
+  }
+  canvas.dragging { cursor: grabbing; }
+
+  .head {
+    position: fixed; left: 0; right: 0; top: 0; pointer-events: none;
+    padding: calc(env(safe-area-inset-top, 0px) + 18px) 20px 0;
+    max-width: 30rem;
+  }
+  .head h1 { margin: 0; font-size: 1.35rem; font-weight: 500; letter-spacing: -0.01em; }
+  .head p { margin: 6px 0 0; font-size: 0.86rem; line-height: 1.45; color: var(--ink-dim); max-width: 24rem; }
+
+  .dock {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    padding: 0 16px calc(env(safe-area-inset-bottom, 0px) + 16px);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+    pointer-events: none;
+  }
+  .dock > * { pointer-events: auto; }
+  .readout { font-size: 0.8rem; line-height: 1.4; color: var(--ink-dim); font-variant-numeric: tabular-nums; }
+  .readout b { color: var(--ink); font-weight: 500; }
+  .controls { display: flex; gap: 8px; }
+  button {
+    font: inherit; font-size: 0.84rem; font-weight: 500;
+    color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 9px 15px; cursor: pointer;
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  button[aria-pressed="true"] { border-color: var(--ember); color: var(--ember); }
+  button:hover { background: rgba(236, 230, 218, 0.1); }
+  button:focus-visible { outline: 2px solid var(--ember); outline-offset: 2px; }
+
+  .hint {
+    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 78px);
+    transform: translateX(-50%);
+    font-size: 0.86rem; color: var(--ink);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 999px;
+    padding: 8px 16px; pointer-events: none; white-space: nowrap;
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    transition: opacity 0.6s;
+  }
+  .hint.gone { opacity: 0; }
+
+  .fail {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    padding: 32px; text-align: center; line-height: 1.5; color: var(--ink-dim);
+  }
+  .fail.on { display: flex; }
+
+  @media (prefers-reduced-motion: reduce) { .hint { transition: none; } }
+</style>
+</head>
+<body>
+<canvas id="gl" aria-label="Real-time rendering of a black hole with an accretion disk. Drag to orbit, pinch or scroll to zoom."></canvas>
+
+<div class="head">
+  <h1>Black hole</h1>
+  <p>Every pixel follows a ray of light bent by gravity, computed live on your GPU.</p>
+</div>
+
+<div class="hint" id="hint">Drag to orbit · pinch to zoom</div>
+
+<div class="dock">
+  <div class="readout" id="readout">&nbsp;</div>
+  <div class="controls">
+    <button id="bDisk" aria-pressed="true">Disk</button>
+    <button id="bAuto" aria-pressed="true">Auto-orbit</button>
+    <button id="bReset">Reset view</button>
+  </div>
+</div>
+
+<div class="fail" id="fail"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById("gl");
+  var failEl = document.getElementById("fail");
+  function fail(msg) { failEl.textContent = msg; failEl.classList.add("on"); }
+
+  var gl = canvas.getContext("webgl2", { antialias: false, alpha: false, powerPreference: "high-performance" });
+  if (!gl) { fail("This page needs WebGL2, which your browser or device doesn't support."); return; }
+
+  var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /* ---------- Shaders ---------- */
+  var VERT = "#version 300 es\nin vec2 aPos;\nvoid main(){ gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+
+  // Units: Schwarzschild radius r_s = 1. Event horizon at r = 1, photon sphere at 1.5, innermost stable orbit at 3.
+  var FRAG = [
+"#version 300 es",
+"precision highp float;",
+"uniform vec2 uRes;",
+"uniform vec3 uCam;",
+"uniform float uTime;",
+"uniform float uFov;",
+"uniform float uDisk;",
+"out vec4 outColor;",
+"",
+"float hash13(vec3 p){ p = fract(p*.1031); p += dot(p, p.zyx+31.32); return fract((p.x+p.y)*p.z); }",
+"vec3 hash33(vec3 p){ p = fract(p*vec3(.1031,.1030,.0973)); p += dot(p, p.yxz+33.33); return fract((p.xxy+p.yxx)*p.zyx); }",
+"float noise3(vec3 p){",
+"  vec3 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);",
+"  return mix(mix(mix(hash13(i),hash13(i+vec3(1,0,0)),f.x), mix(hash13(i+vec3(0,1,0)),hash13(i+vec3(1,1,0)),f.x), f.y),",
+"             mix(mix(hash13(i+vec3(0,0,1)),hash13(i+vec3(1,0,1)),f.x), mix(hash13(i+vec3(0,1,1)),hash13(i+vec3(1,1,1)),f.x), f.y), f.z);",
+"}",
+"float fbm(vec3 p){ float a=.5, s=0.; for(int i=0;i<4;i++){ s+=a*noise3(p); p=p*2.03+vec3(11.7,3.1,7.3); a*=.5; } return s; }",
+"",
+"vec3 starLayer(vec3 d, float scale, float size, float density, float bright){",
+"  vec3 p = d*scale; vec3 id = floor(p); vec3 f = fract(p);",
+"  vec3 h = hash33(id);",
+"  vec3 c = 0.2 + 0.6*h;",
+"  float present = step(density, hash13(id+17.0));",
+"  float s = smoothstep(size, 0.0, length(f-c)) * present;",
+"  float t = hash13(id+5.0);",
+"  vec3 col = mix(vec3(1.0,0.72,0.5), vec3(0.62,0.76,1.0), t);",
+"  return col * s * bright * (0.35 + 1.8*h.z*h.z);",
+"}",
+"",
+"vec3 background(vec3 d){",
+"  vec3 col = vec3(0.0);",
+"  col += starLayer(d, 38.0, 0.075, 0.62, 2.2);",
+"  col += starLayer(d, 74.0, 0.09, 0.66, 1.6);",
+"  col += starLayer(d, 150.0, 0.11, 0.70, 1.2);",
+"  vec3 n = normalize(vec3(0.28, 0.9, 0.3));",
+"  float lat = dot(d, n);",
+"  float band = exp(-lat*lat*13.0);",
+"  float cloud = fbm(d*7.0);",
+"  float dust = fbm(d*3.2+vec3(1.7,4.1,2.2));",
+"  float lane = 1.0 - 0.75*smoothstep(0.5, 0.72, dust)*band;",
+"  vec3 mw = vec3(0.95,0.78,0.62)*band*(0.12+0.85*cloud)*lane;",
+"  float neb = pow(fbm(d*2.3+vec3(9.0,1.0,5.0)), 3.0);",
+"  mw += vec3(0.22,0.32,0.62)*neb*band*0.9;",
+"  col += mw*0.55;",
+"  col += vec3(0.012,0.014,0.024);",
+"  return col;",
+"}",
+"",
+"vec3 blackbody(float t){",
+"  vec3 c = vec3(smoothstep(0.0,0.45,t), smoothstep(0.12,0.85,t), smoothstep(0.35,1.5,t));",
+"  return pow(c, vec3(1.0,1.25,1.6));",
+"}",
+"",
+"void main(){",
+"  vec2 uv = (gl_FragCoord.xy - 0.5*uRes) / min(uRes.x, uRes.y);",
+"  vec3 ro = uCam;",
+"  vec3 fw = normalize(-ro);",
+"  vec3 rt = normalize(cross(fw, vec3(0.0,1.0,0.0)));",
+"  vec3 up = cross(rt, fw);",
+"  vec3 rd = normalize(fw + (uv.x*rt + uv.y*up)*uFov);",
+"",
+"  vec3 p = ro; vec3 v = rd;",
+"  vec3 hv = cross(p, v);",
+"  float h2 = dot(hv, hv);",
+"  vec3 col = vec3(0.0);",
+"  float T = 1.0;",
+"",
+"  for(int i=0; i<360; i++){",
+"    float r2 = dot(p,p);",
+"    float r = sqrt(r2);",
+"    if(r < 1.0){ T = 0.0; break; }",
+"    if(r > 28.0 && dot(p,v) > 0.0){ col += T*background(normalize(v)); break; }",
+"",
+"    float dt = clamp(0.05*r, 0.022, 0.8);",
+"    vec3 a = -1.5*h2*p/(r2*r2*r);",
